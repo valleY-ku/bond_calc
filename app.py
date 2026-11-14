@@ -78,7 +78,7 @@ with calc_tab:
         for i, (k, label) in enumerate(RULE_LABELS.items()):
             with cols[i % 2]:
                 st.number_input(label, min_value=0., step=0.01, format='%.4f', key='r_'+k)
-        placement_months = pd.date_range('2026-12-01', '2200-12-01', freq='MS').strftime('%Y-%m-%d').tolist()
+        placement_months = pd.date_range('2026-12-01', '2030-12-01', freq='MS').strftime('%Y-%m-%d').tolist()
         st.selectbox('Месяц размещения', placement_months, key='r_start',
                      format_func=lambda value: pd.Timestamp(value).strftime('%m.%Y'),
                      help='Доступно с декабря 2026 года. Первый расчётный месяц — следующий после размещения.')
