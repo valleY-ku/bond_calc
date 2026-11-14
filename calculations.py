@@ -247,8 +247,8 @@ def validate_inputs(deal, rules):
         pd.date_range(start + pd.offsets.MonthBegin(1), periods=deal['months'], freq='MS')
     except (ValueError, TypeError, OverflowError) as error:
         raise ValueError('Месяц размещения: укажите первое число месяца, например 2026-12-01, без времени и часового пояса.') from error
-    if start < pd.Timestamp('2026-12-01') or start > pd.Timestamp('2200-12-01'):
-        raise ValueError('Месяц размещения должен быть с декабря 2026 по декабрь 2200 года. Для более ранних дат нет данных ключевой ставки.')
+    if start < pd.Timestamp('2026-12-01') or start > pd.Timestamp('2030-12-01'):
+        raise ValueError('Месяц размещения должен быть с декабря 2026 по декабрь 2030 года. Для более ранних дат нет данных ключевой ставки.')
     rules['start'] = start.strftime('%Y-%m-%d')
     return deal, rules
 
