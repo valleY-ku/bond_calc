@@ -26,11 +26,8 @@ def distribute(deal):
     return retail, institutions, max(available, 0.)
 
 
-def ledger(deal, rules, bank):
-    """Векторный помесячный расчёт без округления промежуточных чисел."""
-    retail, institutions, available = distribute(deal)
-    if not 0 <= bank <= available + 1e-10:
-        raise ValueError('Покупка банка превышает остаток выпуска или лимит.')
+def _prepare(deal, rules):
+    """Общие для всех проверяемых покупок массивы создаются один раз."""
     n = int(deal['months'])
     months = np.arange(1, n + 1)
     # start — месяц размещения (t=0, условно конец месяца).
@@ -41,6 +38,15 @@ def ledger(deal, rules, bank):
                     [rules['key_early'], rules['key_late'], rules['key_2028']], default=rules['key_later'])
     funding = key + rules['funding_spread']
     coupon = key + deal['coupon'] if deal['mode'] == 'КС + спред' else np.full(n, deal['coupon'])
+    return n, months, dates, funding, coupon, key
+
+
+def ledger(deal, rules, bank, *, _prepared=None, _with_frame=True):
+    """Векторный помесячный расчёт без округления промежуточных чисел."""
+    retail, institutions, available = distribute(deal)
+    if not 0 <= bank <= available + 1e-10:
+        raise ValueError('Покупка банка превышает остаток выпуска или лимит.')
+    n, months, dates, funding, coupon, key = _prepared or _prepare(deal, rules)
     resale = min(bank, deal['sales'] * (n - 1))
     hold = bank - resale
     # В конце первого месяца продаж нет; в конце второго — первая продажа.
@@ -67,17 +73,19 @@ def ledger(deal, rules, bank):
     tax = np.maximum(before_tax, 0.) * rules['tax']
     net = before_tax - tax
     cashflows = np.r_[-capital[0], net + capital - next_capital]
-    frame = pd.DataFrame({'Месяц': months, 'Дата': dates,
-                          'Дата денежного потока': dates + pd.offsets.MonthEnd(0),
-                          'Ключевая ставка': key, 'Ставка купона': coupon,
-                          'Ставка фондирования': funding, 'Остаток на начало': position,
-                          'Продано': sold, 'Погашено': redemption, 'Остаток на конец': closing,
-                          'Капитал на начало': capital, 'Купонный доход': coupon_income,
-                          'Фондирование': funding_cost, 'Ожидаемые потери': losses,
-                          'Доход на капитал': capital_income, 'Доход от размещения': placement,
-                          'Доход от перепродажи': secondary, 'Прибыль до налога': before_tax,
-                          'Налог': tax, 'Чистая прибыль': net, 'Поток на капитал': cashflows[1:]})
-    return dict(frame=frame, cf=cashflows, profit=float(net.sum()), exposure=float(capital.sum()/12),
+    frame = None
+    if _with_frame:
+        frame = pd.DataFrame({'Месяц': months, 'Дата': dates,
+                              'Дата денежного потока': dates + pd.offsets.MonthEnd(0),
+                              'Ключевая ставка': key, 'Ставка купона': coupon,
+                              'Ставка фондирования': funding, 'Остаток на начало': position,
+                              'Продано': sold, 'Погашено': redemption, 'Остаток на конец': closing,
+                              'Капитал на начало': capital, 'Купонный доход': coupon_income,
+                              'Фондирование': funding_cost, 'Ожидаемые потери': losses,
+                              'Доход на капитал': capital_income, 'Доход от размещения': placement,
+                              'Доход от перепродажи': secondary, 'Прибыль до налога': before_tax,
+                              'Налог': tax, 'Чистая прибыль': net, 'Поток на капитал': cashflows[1:]})
+    return dict(frame=frame, pre_tax=before_tax, cf=cashflows, profit=float(net.sum()), exposure=float(capital.sum()/12),
                 retail=retail, institutions=institutions, bank=bank, resale=resale, hold=hold,
                 unused=deal['volume']-retail-institutions-bank)
 
@@ -132,17 +140,19 @@ def recommend(deal, rules):
     """
     deal, rules = validate_inputs(deal, rules)
     _, _, maximum = distribute(deal)
-    zero = summarize(ledger(deal, rules, 0.), rules)
+    prepared = _prepare(deal, rules)
+    zero = summarize(ledger(deal, rules, 0., _prepared=prepared, _with_frame=False), rules)
     if maximum == 0:
         zero['status_code'] = 'no_capacity'
         reason = 'выпуск полностью распределён инвесторам' if zero['unused'] <= 1e-12 else 'свободный лимит банка равен нулю'
         zero['status'] = f'Без балансовой позиции: {reason}. Прибыль от размещения учтена; IRR и ROE неприменимы.'
+        zero['frame'] = ledger(deal, rules, 0., _prepared=prepared)['frame']
         return zero
     cache = {}
     def evaluate(b):
         b = float(np.clip(b, 0., maximum))
         if b not in cache:
-            cache[b] = ledger(deal, rules, b)
+            cache[b] = ledger(deal, rules, b, _prepared=prepared, _with_frame=False)
         return cache[b]
     points = {0., maximum}
     if deal['sales'] > 0:
@@ -159,7 +169,7 @@ def recommend(deal, rules):
                     additions.append(float(root))
         return points | set(additions)
 
-    points = add_zero_crossings(points, lambda r: r['frame']['Прибыль до налога'].to_numpy())
+    points = add_zero_crossings(points, lambda r: r['pre_tax'])
     points = add_zero_crossings(points, lambda r: r['cf'])
     discount = (1+rules['irr_min']) ** (-np.arange(deal['months']+1)/12)
     def constraints(r):
@@ -190,12 +200,21 @@ def recommend(deal, rules):
             gap = right-left
             pad = min(rules['tolerance']/10, gap/4)
             candidates.update([left+pad, right-pad])
+    # Сначала проверяем самые прибыльные варианты. IRR нужна только до
+    # первого допустимого: все оставшиеся варианты уже не выгоднее него.
     valid = []
-    for b in candidates:
-        if b > 1e-12:
-            r = summarize(evaluate(b), rules)
-            if r['passed']:
-                valid.append(r)
+    ordered_candidates = sorted((evaluate(b) for b in candidates if b > 1e-12),
+                                key=lambda r: r['profit'], reverse=True)
+    for candidate in ordered_candidates:
+        # Дешёвая проверка ROE использует тот же допуск, что summarize().
+        if candidate['exposure'] <= 0:
+            continue
+        if candidate['profit']/candidate['exposure'] < rules['roe_min']-1e-10:
+            continue
+        result = summarize(candidate, rules)
+        if result['passed']:
+            valid.append(result)
+            break
     best = max([zero]+valid, key=lambda r: r['profit'])
     if unsupported:
         raise ValueError('В этой конфигурации встречаются потоки с неоднозначной IRR. Автоматическая рекомендация остановлена; проверьте ставки и методику.')
@@ -208,6 +227,7 @@ def recommend(deal, rules):
     else:
         best['status_code'] = 'approved'
         best['status'] = 'Оба порога выполнены.'
+    best['frame'] = ledger(deal, rules, best['bank'], _prepared=prepared)['frame']
     return best
 
 
